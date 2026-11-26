@@ -1,11 +1,17 @@
 import os
 import regex as re
 
-from collections import Counter
+from collections import Counter, defaultdict
+
+Pair = tuple[bytes, bytes]
+Word = tuple[bytes, ...]
+
+PREPAT = r"""'(?:[sdmt]|ll|ve|re)| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+"""
+PREPAT_compile = re.compile(PREPAT)
 
 def split_special(
-    text: str,
-    special_tokens: list[str]
+        text: str,
+        special_tokens: list[str]
 ) -> list[str]:
     if not special_tokens:
         return [text]
@@ -14,52 +20,40 @@ def split_special(
     splited = re.split(PAT, text)
     return splited
 
-PREPAT = r"""'(?:[sdmt]|ll|ve|re)| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+"""
-PREPAT_compile = re.compile(PREPAT)
-
 def pretokenize(text: str) -> Counter[str]:
     counter = Counter()
-    for match in PREPAT_compile.finditer(text):
-        pretoken = match.group()
+    for item in PREPAT_compile.finditer(text):
+        pretoken = item.group()
         counter[pretoken] += 1
     return counter
 
-def count_adjacent(
-    byte_count: Counter[tuple[bytes, ...]]
-) -> Counter[tuple[bytes, bytes]]:
-    count: Counter[tuple[bytes, bytes]] = Counter()
-    for key, freq in byte_count.items():
-        for i in range(len(key) - 1):
-            count[(key[i], key[i + 1])] += freq
-    return count
+def get_pairs(word: Word) -> Counter[Pair]:
+    return Counter(zip(word, word[1:]))
 
-def merge_once(
-    byte_count: Counter[tuple[bytes, ...]], 
-    best_pair: tuple[bytes, bytes], 
-) -> Counter[tuple[bytes, ...]]:
-    new_byte_count = Counter()
-    for key, freq in byte_count.items():
-        new_key = []
-        i = 0
-        n = len(key)
-        while i < n:
-            if i == n - 1 or (key[i], key[i + 1]) != best_pair:
-                new_key.append(key[i])
-                i += 1
-            else:
-                combined = best_pair[0] + best_pair[1]
-                new_key.append(combined)
-                i += 2
-        new_byte_count[tuple(new_key)] += freq
-    return new_byte_count
+def merge_word(
+        word: Word, 
+        best_pair: Pair, 
+) -> Word:
+    merged = best_pair[0] + best_pair[1]
+    new_word = []
+    i = 0
+
+    while i < len(word):
+        if i + 1 < len(word) and (word[i], word[i + 1]) == best_pair:
+            new_word.append(merged)
+            i += 2
+        else:
+            new_word.append(word[i])
+            i += 1
+    return tuple(new_word)
 
 
 
 def train_bpe(
-    input_path: str | os.PathLike,
-    vocab_size: int,
-    special_tokens: list[str],
-    **kwargs,
+        input_path: str | os.PathLike,
+        vocab_size: int,
+        special_tokens: list[str],
+        **kwargs,
 ) -> tuple[dict[int, bytes], list[tuple[bytes, bytes]]]:
     """
     Main function for training bpe, also the api.
@@ -77,25 +71,56 @@ def train_bpe(
     merges: list[tuple[bytes, bytes]] = []
 
     # Transfer strings in total_count into byte strings
-    byte_count = Counter()
+    # Using lists to store, instead of Counters
+    # Easier to update, and assigns a unique id to each word(the index)
+    words: list[Word] = []
+    weights: list[int] = []
     for key, freq in total_count.items():
-        encoded = key.encode("utf-8")
-        byte_str = tuple(bytes([b]) for b in encoded)
-        byte_count[byte_str] += freq
+        words.append(tuple(bytes([b]) for b in key.encode("utf-8")))
+        weights.append(freq)
 
-    # Merge stage
-    while len(vocab) < vocab_size:
-        adjacent_bytes = count_adjacent(byte_count)
-        if not adjacent_bytes:
-            break
+    # Count adjacent byte pairs
+    # Mapping each byte pair to the words that contains it
+    pair_count: Counter[Pair] = Counter()
+    pair_to_words: dict[Pair, set[int]] = defaultdict(set)
+    for word_id, (word, weight) in enumerate(zip(words, weights)):
+        for pair, times in get_pairs(word).items():
+            pair_count[pair] += times * weight
+            pair_to_words[pair].add(word_id)
 
+    # Main merging iteration
+    while len(vocab) < vocab_size and pair_count:
         best_pair, best_freq = max(
-            adjacent_bytes.items(),
+            pair_count.items(),
             key=lambda item: (item[1], item[0])
         )
 
-        byte_count = merge_once(byte_count, best_pair)
-        merges += [best_pair]
+        # Indentify the affected words
+        affected_word_ids = tuple(pair_to_words[best_pair])
+        for word_id in affected_word_ids:
+            old_word = words[word_id]
+            weight = weights[word_id]
+
+            # Remove the affect of the pairs in the old word
+            for old_pair, times in get_pairs(old_word).items():
+                pair_count[old_pair] -= weight * times
+                if pair_count[old_pair] == 0:
+                    del pair_count[old_pair]
+
+                # Remove the old word from the pair-word map
+                word_ids = pair_to_words[old_pair]
+                word_ids.remove(word_id)
+                if not word_ids:
+                    del pair_to_words[old_pair]
+
+            # Merge the old word and calculate the contributions of the new word
+            new_word = merge_word(old_word, best_pair)
+            words[word_id] = new_word
+            for new_pair, times in get_pairs(new_word).items():
+                pair_count[new_pair] += times * weight
+                pair_to_words[new_pair].add(word_id)
+
+        merges.append(best_pair)
         vocab[len(vocab)] = best_pair[0] + best_pair[1]
 
     return vocab, merges
