@@ -594,5 +594,6 @@ def run_train_bpe(
         input_path,
         vocab_size,
         special_tokens,
+        num_processes=4,
         **kwargs
     )
