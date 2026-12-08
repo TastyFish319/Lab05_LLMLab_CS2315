@@ -3,6 +3,7 @@ import pickle
 import regex as re
 from collections.abc import Iterator, Iterable
 from collections import deque
+from functools import lru_cache
 
 Pair = tuple[bytes, bytes]
 Word = tuple[bytes, ...]
@@ -15,7 +16,9 @@ class Tokenizer:
         self, 
         vocab: dict[int, bytes], 
         merges: list[Pair], 
-        special_tokens: list[str] | None = None
+        special_tokens: list[str] | None = None,
+        *,
+        cache_size: int = 4096
     ):
         # 1. Basics
         self.vocab = vocab.copy()
@@ -55,12 +58,19 @@ class Tokenizer:
         else:
             self.special_pattern = None
 
+        # 4. Create cache of an object's own
+        self._apply_bpe = lru_cache(maxsize=cache_size)(
+            self._apply_bpe
+        )
+
     @classmethod
     def from_files(
         cls,
         vocab_filepath: str | os.PathLike,
         merges_filepath: str | os.PathLike,
-        special_tokens: list[str] | None = None
+        special_tokens: list[str] | None = None,
+        *,
+        cache_size: int = 4096
     ):
         with open(vocab_filepath, "rb") as f:
             vocab = pickle.load(f)
@@ -68,7 +78,7 @@ class Tokenizer:
         with open(merges_filepath, "rb") as f:
             merges = pickle.load(f)
 
-        return cls(vocab, merges, special_tokens)
+        return cls(vocab, merges, special_tokens, cache_size=cache_size)
 
     def decode(self, ids: list[int]) -> str:
         return b"".join(
@@ -96,7 +106,7 @@ class Tokenizer:
                 best_pair = pair
         return best_pair
 
-    def _apply_bpe(self, pretoken: bytes) -> list[bytes]:
+    def _apply_bpe(self, pretoken: bytes) -> tuple[bytes, ...]:
         tokens = [bytes([b]) for b in pretoken]
         while len(tokens) > 1:
             best_pair = self._best_pair(tokens)
@@ -104,7 +114,7 @@ class Tokenizer:
                 break
             else:
                 tokens = self._merge_pair(tokens, best_pair)
-        return tokens
+        return tuple(tokens)
 
     @staticmethod
     def _merge_pair(
