@@ -13,6 +13,7 @@ from cs336_basics.bpe import train_bpe
 from cs336_basics.tokenizer import Tokenizer
 from cs336_basics.linear_module import Linear
 from cs336_basics.embedding_module import Embedding
+from cs336_basics.rmsnorm_module import RMSNorm
 
 def run_linear(
     d_in: int,
@@ -394,7 +395,14 @@ def run_rmsnorm(
         Float[Tensor,"... d_model"]: Tensor of with the same shape as `in_features` with the output of running
         RMSNorm of the `in_features`.
     """
-    raise NotImplementedError
+    layer = RMSNorm(
+        d_model,
+        eps,
+        device=weights.device,
+        dtype=weights.dtype
+    )
+    layer.load_state_dict({"gamma": weights})
+    return layer(in_features)
 
 
 def run_silu(in_features: Float[Tensor, " ..."]) -> Float[Tensor, " ..."]:
