@@ -15,6 +15,7 @@ from cs336_basics.linear_module import Linear
 from cs336_basics.embedding_module import Embedding
 from cs336_basics.rmsnorm_module import RMSNorm
 from cs336_basics.swiglu_module import SwiGLU
+from cs336_basics.rope_module import RoPE
 
 def run_linear(
     d_in: int,
@@ -229,7 +230,13 @@ def run_rope(
     Returns:
         Float[Tensor, " ... sequence_length d_k"]: Tensor with RoPEd input.
     """
-    raise NotImplementedError
+    layer = RoPE(
+        theta,
+        d_k,
+        max_seq_len,
+        device=in_query_or_key.device
+    )
+    return layer(x=in_query_or_key, token_positions=token_positions)
 
 
 def run_transformer_block(
