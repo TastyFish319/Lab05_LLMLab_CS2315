@@ -14,10 +14,12 @@ from cs336_basics.tokenizer import Tokenizer
 from cs336_basics.linear_module import Linear
 from cs336_basics.embedding_module import Embedding
 from cs336_basics.rmsnorm_module import RMSNorm
-from cs336_basics.swiglu_module import SwiGLU
+from cs336_basics.swiglu_module import silu, SwiGLU
 from cs336_basics.rope_module import RoPE
 from cs336_basics.attention_module import softmax, scaled_dot_product_attention, MultiHeadSelfAttention
 from cs336_basics.transformer import TransformerBlock, TransformerLM
+from cs336_basics.cross_entropy import cross_entropy
+
 
 def run_linear(
     d_in: int,
@@ -535,7 +537,7 @@ def run_silu(in_features: Float[Tensor, " ..."]) -> Float[Tensor, " ..."]:
         Float[Tensor,"..."]: of with the same shape as `in_features` with the output of applying
         SiLU to each element.
     """
-    raise NotImplementedError
+    return silu(in_features)
 
 
 def run_get_batch(
@@ -592,7 +594,7 @@ def run_cross_entropy(
     Returns:
         Float[Tensor, ""]: The average cross-entropy loss across examples.
     """
-    raise NotImplementedError
+    return cross_entropy(inputs, targets)
 
 
 def run_gradient_clipping(parameters: Iterable[torch.nn.Parameter], max_l2_norm: float) -> None:
