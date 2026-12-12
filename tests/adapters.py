@@ -17,6 +17,7 @@ from cs336_basics.rmsnorm_module import RMSNorm
 from cs336_basics.swiglu_module import SwiGLU
 from cs336_basics.rope_module import RoPE
 from cs336_basics.attention_module import softmax, scaled_dot_product_attention, MultiHeadSelfAttention
+from cs336_basics.transformer import TransformerBlock, TransformerLM
 
 def run_linear(
     d_in: int,
@@ -263,6 +264,37 @@ def run_rope(
     return layer(x=in_query_or_key, token_positions=token_positions)
 
 
+def convert_block_weights(
+    weights: dict[str, Tensor],
+    prefix: str = ""
+) -> dict[str, Tensor]:
+    """
+    To address interface name inconsistency issues.
+    """
+    return {
+        prefix + "attn.qkv_proj.weight": torch.cat(
+            [
+                weights[prefix + "attn.q_proj.weight"],
+                weights[prefix + "attn.k_proj.weight"],
+                weights[prefix + "attn.v_proj.weight"]
+            ],
+            dim=0
+        ),
+        prefix + "attn.o_proj.weight":
+            weights[prefix + "attn.output_proj.weight"],
+        prefix + "attn_norm.gamma":
+            weights[prefix + "ln1.weight"],
+        prefix + "ffn_norm.gamma":
+            weights[prefix + "ln2.weight"],
+        prefix + "ffn.w1.weight":
+            weights[prefix + "ffn.w1.weight"],
+        prefix + "ffn.w2.weight":
+            weights[prefix + "ffn.w2.weight"],
+        prefix + "ffn.w3.weight":
+            weights[prefix + "ffn.w3.weight"]
+    }
+
+
 def run_transformer_block(
     d_model: int,
     num_heads: int,
@@ -333,7 +365,24 @@ def run_transformer_block(
         Float[Tensor, "batch sequence_length d_model"] Tensor with the output of
         running the Transformer block on the input features while using RoPE.
     """
-    raise NotImplementedError
+    rope = RoPE(
+        theta,
+        d_model // num_heads,
+        max_seq_len,
+        device=in_features.device
+    )
+    layer = TransformerBlock(
+        d_model,
+        num_heads,
+        d_ff,
+        rope=rope,
+        device=in_features.device,
+        dtype=weights["ln1.weight"].dtype
+    )
+
+    layer.load_state_dict(convert_block_weights(weights))
+    
+    return layer(in_features)
 
 
 def run_transformer_lm(
@@ -415,7 +464,34 @@ def run_transformer_lm(
         Float[Tensor, "batch_size sequence_length vocab_size"]: Tensor with the predicted unnormalized
         next-word distribution for each token.
     """
-    raise NotImplementedError
+    model = TransformerLM(
+        vocab_size,
+        context_length,
+        num_layers,
+        d_model,
+        num_heads,
+        d_ff,
+        rope_theta,
+        device=in_indices.device,
+        dtype=weights["token_embeddings.weight"].dtype
+    )
+
+    state_dict = {
+        "ebd.weight": weights["token_embeddings.weight"],
+        "final_norm.gamma": weights["ln_final.weight"],
+        "lm_head.weight": weights["lm_head.weight"]
+    }
+
+    for i in range(num_layers):
+        state_dict.update(
+            convert_block_weights(
+                weights,
+                prefix=f"layers.{i}."
+            )
+        )
+
+    model.load_state_dict(state_dict)
+    return model(in_indices)
 
 
 def run_rmsnorm(
