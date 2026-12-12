@@ -119,3 +119,318 @@ Increasing the context length from 1,024 to 16,384 increases the total forward-p
 
 The combined contribution of attention score and weighted-value computations increases from 9.16% to 61.73% because these operations scale quadratically with the sequence length, whereas attention projections, feed-forward networks, and the LM head scale linearly.
 
+## 4.3 AdamW Accounting
+
+Let
+
+- $B$ = batch_size
+- $S$ = context_length
+- $L$ = num_layers
+- $D$ = d_model
+- $H$ = num_heads
+- $V$ = vocab_size
+- $F$ = d_ff
+
+Assume that $F = \frac{8}{3}D$ and that all floating-point tensors
+are represented in float32, requiring 4 bytes per element.
+
+## (a) Peak Memory Usage
+
+### Parameters
+
+The total number of trainable parameters is
+
+$$
+P = 2VD + L(4D^2 + 3DF + 2D) + D.
+$$
+
+Substituting $F = \frac{8}{3}D$ gives
+
+$$
+P = 2VD + L(12D^2 + 2D) + D.
+$$
+
+Therefore, the memory usage of parameters is
+
+$$
+\boxed{M_{\mathrm{param}} = 4P}
+$$
+
+bytes.
+
+### Activations
+
+The number of activation elements in each Transformer block is:
+
+| Component | Number of elements |
+|---|---:|
+| Two RMSNorm layers | $2BSD$ |
+| Query, key and value projections | $3BSD$ |
+| Attention scores | $BHS^2$ |
+| Attention softmax | $BHS^2$ |
+| Weighted sum of values | $BSD$ |
+| Attention output projection | $BSD$ |
+| SwiGLU input projections | $2BSF$ |
+| SiLU activation | $BSF$ |
+| Element-wise multiplication | $BSF$ |
+| SwiGLU output projection | $BSD$ |
+| Total | $8BSD + 4BSF + 2BHS^2$ |
+
+Outside the Transformer blocks, we count:
+
+- Final RMSNorm: $BSD$.
+- Output logits: $BSV$.
+- Cross-entropy: $BSV + BS$, assuming one vocabulary-sized
+  intermediate tensor and one loss per token.
+
+Thus, the activation memory is
+
+$$
+M_{\mathrm{act}}
+=
+4B\left[
+L(8SD + 4SF + 2HS^2)
++ SD + 2SV + S
+\right].
+$$
+
+Substituting $F = \frac{8}{3}D$ gives
+
+$$
+\boxed{
+M_{\mathrm{act}}
+=
+4B\left[
+L\left(\frac{56}{3}SD + 2HS^2\right)
++ SD + 2SV + S
+\right]
+}
+$$
+
+### Gradients
+
+Each trainable parameter has a corresponding gradient, so
+
+$$
+\boxed{M_{\mathrm{grad}} = 4P}
+$$
+
+### Optimizer State
+
+AdamW maintains a first moment estimate and a second moment
+estimate for each trainable parameter. Ignoring scalar step
+counters, its optimizer state requires
+
+$$
+\boxed{M_{\mathrm{opt}} = 8P}
+$$
+
+### Total Memory
+
+Under the simplified accounting scheme that counts the listed
+activations together with all parameters, gradients and optimizer
+states, the estimated peak memory usage is
+
+$$
+\begin{aligned}
+M_{\mathrm{total}}
+&= M_{\mathrm{param}} + M_{\mathrm{act}}
++ M_{\mathrm{grad}} + M_{\mathrm{opt}} \\
+&= 16P + M_{\mathrm{act}}.
+\end{aligned}
+$$
+
+Therefore,
+
+$$
+\boxed{
+\begin{aligned}
+M_{\mathrm{total}}
+={}&16\left[2VD+L(12D^2+2D)+D\right]\\
+&+4B\left[
+L\left(\frac{56}{3}SD+2HS^2\right)
++SD+2SV+S
+\right]
+\end{aligned}
+}
+$$
+
+bytes.
+
+## (b) Maximum Batch Size for GPT-2 XL
+
+For the GPT-2 XL-shaped model, we use
+
+$$
+V=50257,\quad S=1024,\quad L=48,
+$$
+
+$$
+D=1600,\quad H=25,\quad F=4288,
+$$
+
+where the feed-forward dimension is rounded to a multiple of 64.
+
+The total number of trainable parameters is
+
+$$
+\begin{aligned}
+P
+&=2VD+L(4D^2+3DF+2D)+D\\
+&=1,640,452,800.
+\end{aligned}
+$$
+
+The memory usage of parameters, gradients and optimizer states is
+
+$$
+16P=26,247,244,800\text{ bytes}.
+$$
+
+The activation memory is
+
+$$
+\begin{aligned}
+M_{\mathrm{act}}
+&=4B\left[
+L(8SD+4SF+2HS^2)+SD+2SV+S
+\right]\\
+&=16,373,395,456B\text{ bytes}.
+\end{aligned}
+$$
+
+Using $1\text{ GB}=10^9$ bytes, the total memory is
+
+$$
+\boxed{
+M_{\mathrm{total}}(B)
+=16.3734B+26.2472\text{ GB}
+}
+$$
+
+For an 80 GB memory budget,
+
+$$
+16.3734B+26.2472\leq80.
+$$
+
+Therefore,
+
+$$
+B\leq3.2829.
+$$
+
+The maximum integer batch size is
+
+$$
+\boxed{B_{\max}=3}.
+$$
+
+## (c) FLOPs per AdamW Step
+
+For each trainable parameter, AdamW performs the following
+operations:
+
+| Operation | FLOPs per parameter |
+|---|---:|
+| First moment update | 3 |
+| Second moment update | 4 |
+| Adaptive parameter update | 5 |
+| Decoupled weight decay | 1 |
+| Total | 13 |
+
+We assume that scalar quantities shared across parameters,
+including the bias-corrected learning rate and the weight
+decay factor $1-\alpha\lambda$, are precomputed.
+
+Counting each scalar arithmetic operation and square root as one
+FLOP, the total optimizer update cost is approximately
+
+$$
+\boxed{
+C_{\mathrm{AdamW}}=13P
+}
+$$
+
+or, equivalently,
+
+$$
+\boxed{
+C_{\mathrm{AdamW}}
+=13\left[2VD+L(12D^2+2D)+D\right].
+}
+$$
+
+## (d) Total Training Time
+
+The forward-pass FLOPs per sequence are approximately
+
+$$
+C_{\mathrm{forward}}
+=
+L(8SD^2+4S^2D+6SDF)+2SDV.
+$$
+
+For GPT-2 XL,
+
+$$
+C_{\mathrm{forward}}
+=3,516,769,894,400
+\approx3.51677\times10^{12}.
+$$
+
+Since the backward pass requires twice the FLOPs of the forward
+pass, the total model FLOPs per training step with $B=1024$ are
+
+$$
+\begin{aligned}
+C_{\mathrm{step}}
+&=3BC_{\mathrm{forward}}\\
+&=3\times1024\times3,516,769,894,400\\
+&\approx1.08035\times10^{16}.
+\end{aligned}
+$$
+
+The optimizer update cost is negligible compared with the
+forward and backward passes.
+
+For 400,000 training steps, the total training FLOPs are
+
+$$
+C_{\mathrm{total}}
+=
+400000C_{\mathrm{step}}
+\approx4.32141\times10^{21}.
+$$
+
+At 50% MFU, the effective FLOP throughput of the H100 is
+
+$$
+R=0.5\times495\times10^{12}
+=2.475\times10^{14}\text{ FLOPs/s}.
+$$
+
+Therefore, the total training time is
+
+$$
+\begin{aligned}
+T
+&=\frac{C_{\mathrm{total}}}{R\times3600}\\
+&\approx4850.06\text{ hours}.
+\end{aligned}
+$$
+
+Hence,
+
+$$
+\boxed{
+T\approx4.85\times10^3\text{ hours}
+\approx202.09\text{ days}.
+}
+$$
+
+Since a batch size of 1024 cannot fit into the GPU memory
+simultaneously, gradient accumulation would be required.
+This estimate assumes that 50% MFU can be sustained throughout
+training.
+
