@@ -4,6 +4,7 @@ import regex as re
 from collections import Counter, defaultdict
 from typing import BinaryIO
 from concurrent.futures import ProcessPoolExecutor
+from multiprocessing import get_context
 
 Pair = tuple[bytes, bytes]
 Word = tuple[bytes, ...]
@@ -139,7 +140,10 @@ def train_bpe(
         if len(tasks) == 1:
             total_count.update(pretokenize_file_chunk(tasks[0]))
         elif tasks:
-            with ProcessPoolExecutor(max_workers=min(num_processes, len(tasks))) as executor:
+            with ProcessPoolExecutor(
+                max_workers=min(num_processes, len(tasks)),
+                mp_context=get_context("forkserver")
+            ) as executor:
                 for counts in executor.map(pretokenize_file_chunk, tasks):
                     total_count.update(counts)
 
