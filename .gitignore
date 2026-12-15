@@ -161,4 +161,12 @@ cython_debug/
 
 .ruff_cache/
 *.zip
+
+# Training datasets
 data/
+
+# Training outputs
+outputs/
+
+# Profiling results
+*.prof
