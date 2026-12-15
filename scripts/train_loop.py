@@ -1,6 +1,7 @@
 import argparse
 import csv
 import math
+import random
 import time
 from pathlib import Path
 
@@ -11,7 +12,7 @@ from cs336_basics.transformer import TransformerLM
 from cs336_basics.cross_entropy import cross_entropy
 from cs336_basics.optimizer_module import AdamW, cosine_lr, gradient_clip
 from cs336_basics.data_loading import get_batch
-from cs336_basics.checkpointing import save_checkpoint, load_checkpoint
+from cs336_basics.checkpointing import save_checkpoint, load_training_checkpoint
 
 
 def parse_args():
@@ -68,7 +69,52 @@ def load_dataset(
     if path.endswith(".npy"):
         return np.load(path, mmap_mode="r")
 
-    return np.memmap(path, dtype=dtype, mode="r")
+    try:
+        raw_dtype = np.dtype(dtype)
+    except TypeError as exc:
+        raise ValueError(f"Invalid --data-dtype: {dtype}") from exc
+    if raw_dtype.kind not in "iu" or not raw_dtype.isnative:
+        raise ValueError("--data-dtype must be a native integer type")
+    return np.memmap(path, dtype=raw_dtype, mode="r")
+
+
+def validate_args(args: argparse.Namespace) -> None:
+    for name in (
+        "batch_size", "context_length", "max_steps", "log_interval",
+        "eval_interval", "eval_batches", "checkpoint_interval", "vocab_size",
+        "d_model", "d_ff", "num_layers", "num_heads", "rope_theta", "eps",
+        "max_grad_norm", "max_lr",
+    ):
+        value = getattr(args, name)
+        if value <= 0 or not math.isfinite(value):
+            raise ValueError(f"--{name.replace('_', '-')} must be finite and positive")
+
+    if not 0 <= args.warmup_steps < args.max_steps:
+        raise ValueError("Expected 0 <= warmup_steps < max_steps")
+    if not 0 <= args.seed < 2**32:
+        raise ValueError("seed must fit in an unsigned 32-bit integer")
+    if args.d_model % args.num_heads or (args.d_model // args.num_heads) % 2:
+        raise ValueError("d_model must be divisible by num_heads with an even RoPE head dimension")
+    if not 0 <= args.min_lr <= args.max_lr:
+        raise ValueError("Expected 0 <= min_lr <= max_lr")
+    if not (0 <= args.beta1 < 1 and 0 <= args.beta2 < 1):
+        raise ValueError("beta1 and beta2 must be in [0, 1)")
+    if not math.isfinite(args.weight_decay) or args.weight_decay < 0:
+        raise ValueError("weight_decay must be finite and nonnegative")
+
+
+def validate_dataset(name: str, data: np.ndarray, context_length: int, vocab_size: int) -> None:
+    if data.ndim != 1 or data.dtype.kind not in "iu" or not data.dtype.isnative:
+        raise ValueError(f"{name} must be a one-dimensional array of native integer token IDs")
+    if len(data) <= context_length:
+        raise ValueError(f"{name} needs at least {context_length + 1} tokens")
+
+    # Check the entire memory map without allocating a dataset-sized mask.
+    chunk_size = 1 << 20
+    for start in range(0, len(data), chunk_size):
+        chunk = data[start:start + chunk_size]
+        if chunk.min() < 0 or chunk.max() >= vocab_size:
+            raise ValueError(f"{name} contains token IDs outside [0, {vocab_size}) near offset {start}")
 
 
 @torch.no_grad()
@@ -82,45 +128,25 @@ def evaluate(
 ) -> float:
 
     was_training = model.training
-    model.eval()
-
-    total_loss = 0.0
-
-    for _ in range(num_batches):
-        x, y = get_batch(
-            dataset,
-            batch_size,
-            context_length,
-            device
-        )
-
-        logits = model(x)
-        loss = cross_entropy(logits, y)
-        total_loss += loss.item()
-
-    model.train(was_training)
-
-    return total_loss / num_batches
+    sampling_state = np.random.get_state()
+    try:
+        model.eval()
+        total_loss = 0.0
+        for _ in range(num_batches):
+            x, y = get_batch(dataset, batch_size, context_length, device)
+            total_loss += cross_entropy(model(x), y).item()
+        return total_loss / num_batches
+    finally:
+        np.random.set_state(sampling_state)
+        model.train(was_training)
 
 
 def main():
     args = parse_args()
 
     # 1. Initialization
-
-    if not 0 <= args.warmup_steps < args.max_steps:
-        raise ValueError("Invalid warmup steps")
-
-    if min(
-        args.batch_size,
-        args.context_length,
-        args.log_interval,
-        args.eval_interval,
-        args.eval_batches,
-        args.checkpoint_interval
-    ) <= 0:
-        raise ValueError("Training arguments must be positive")
-
+    validate_args(args)
+    random.seed(args.seed)
     torch.manual_seed(args.seed)
     np.random.seed(args.seed)
 
@@ -131,6 +157,9 @@ def main():
     train_data = load_dataset(args.train_data, args.data_dtype)
     val_data = load_dataset(args.val_data, args.data_dtype)
 
+    validate_dataset("train_data", train_data, args.context_length, args.vocab_size)
+    validate_dataset("val_data", val_data, args.context_length, args.vocab_size)
+
     # 3. Initialize model
 
     model = TransformerLM(
@@ -140,7 +169,7 @@ def main():
         d_ff=args.d_ff,
         num_layers=args.num_layers,
         num_heads=args.num_heads,
-        rope_theta=args.rope_theta
+        theta=args.rope_theta
     ).to(device)
 
     # 4. Initialize optimizer
@@ -166,15 +195,18 @@ def main():
     # 5. Resume training
 
     start_step = 0
+    previous_elapsed = 0.0
 
     if args.resume_from is not None:
-        start_step = load_checkpoint(
+        start_step, previous_elapsed = load_training_checkpoint(
             args.resume_from,
             model,
             optimizer
         )
 
-        print(f"Resumed from step {start_step}")
+        if not 0 <= start_step <= args.max_steps:
+            raise ValueError("Checkpoint iteration must be between 0 and max_steps")
+        print(f"Resumed from step {start_step} at {previous_elapsed:.2f}s")
 
     # 6. Prepare logging and checkpointing
 
@@ -247,6 +279,7 @@ def main():
             # 7.4 Backward pass
 
             loss.backward()
+            del logits
 
             # 7.5 Gradient clipping
 
@@ -307,7 +340,7 @@ def main():
                         f" | PPL: {val_perplexity:.2f}"
                     )
 
-                elapsed_time = time.perf_counter() - start_time
+                elapsed_time = previous_elapsed + (time.perf_counter() - start_time)
                 tokens = (
                     iteration
                     * args.batch_size
@@ -340,7 +373,8 @@ def main():
                     model,
                     optimizer,
                     iteration,
-                    checkpoint_path
+                    checkpoint_path,
+                    elapsed_time=previous_elapsed + (time.perf_counter() - start_time),
                 )
 
                 print(f"Checkpoint saved at step {iteration}")

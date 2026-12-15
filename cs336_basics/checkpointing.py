@@ -1,36 +1,66 @@
 import os
-import torch
+import random
 from typing import BinaryIO, IO
+
+import numpy as np
+import torch
+
+type CheckpointPath = str | os.PathLike | BinaryIO | IO[bytes]
 
 
 def save_checkpoint(
     model: torch.nn.Module,
     optimizer: torch.optim.Optimizer,
     iteration: int,
-    out: str | os.PathLike | BinaryIO | IO[bytes]
+    out: CheckpointPath,
+    *,
+    elapsed_time: float = 0.0,
 ) -> None:
-
+    # Store NumPy's keys as plain integers for torch.load(weights_only=True).
+    name, keys, pos, has_gauss, cached = np.random.get_state()
     checkpoint = {
         "model": model.state_dict(),
         "optimizer": optimizer.state_dict(),
-        "iteration": iteration
+        "iteration": iteration,
+        "elapsed_time": elapsed_time,
+        "numpy_rng": (name, keys.tolist(), pos, has_gauss, cached),
+        "python_rng": random.getstate(),
+        "torch_rng": torch.get_rng_state(),
     }
+    if torch.cuda.is_initialized():
+        checkpoint["cuda_rng"] = torch.cuda.get_rng_state_all()
 
     torch.save(checkpoint, out)
 
 
-def load_checkpoint(
-    src: str | os.PathLike | BinaryIO | IO[bytes],
+def load_training_checkpoint(
+    src: CheckpointPath,
     model: torch.nn.Module,
-    optimizer: torch.optim.Optimizer
-) -> int:
-
-    checkpoint = torch.load(
-        src,
-        map_location="cpu"
-    )
-
+    optimizer: torch.optim.Optimizer,
+) -> tuple[int, float]:
+    checkpoint = torch.load(src, map_location="cpu", weights_only=True)
     model.load_state_dict(checkpoint["model"])
     optimizer.load_state_dict(checkpoint["optimizer"])
 
-    return checkpoint["iteration"]
+    # Older checkpoints contain only the model, optimizer and iteration.
+    if "numpy_rng" in checkpoint:
+        np.random.set_state(checkpoint["numpy_rng"])
+    if "python_rng" in checkpoint:
+        random.setstate(checkpoint["python_rng"])
+    if "torch_rng" in checkpoint:
+        torch.set_rng_state(checkpoint["torch_rng"])
+    if "cuda_rng" in checkpoint and torch.cuda.is_available():
+        for index, state in enumerate(checkpoint["cuda_rng"][:torch.cuda.device_count()]):
+            torch.cuda.set_rng_state(state, index)
+
+    return checkpoint["iteration"], checkpoint.get("elapsed_time", 0.0)
+
+
+def load_checkpoint(
+    src: CheckpointPath,
+    model: torch.nn.Module,
+    optimizer: torch.optim.Optimizer,
+) -> int:
+    """Keep the assignment's iteration-only return value."""
+    iteration, _ = load_training_checkpoint(src, model, optimizer)
+    return iteration
