@@ -3,7 +3,7 @@ import csv
 import math
 import random
 import time
-from pathlib import Path
+from datetime import datetime
 
 import numpy as np
 import torch
@@ -13,14 +13,16 @@ from cs336_basics.cross_entropy import cross_entropy
 from cs336_basics.optimizer_module import AdamW, cosine_lr, gradient_clip
 from cs336_basics.data_loading import get_batch
 from cs336_basics.checkpointing import save_checkpoint, load_training_checkpoint
+from .experiment import export_file, prepare_run, resume_config
+from .plot_training import plot_training
 
 
 def parse_args():
     parser = argparse.ArgumentParser()
 
     # 1. Dataset
-    parser.add_argument("--train-data", type=str, required=True)
-    parser.add_argument("--val-data", type=str, required=True)
+    parser.add_argument("--train-data", type=str)
+    parser.add_argument("--val-data", type=str)
     parser.add_argument("--data-dtype", type=str, default="uint16")
 
     # 2. Model
@@ -53,13 +55,26 @@ def parse_args():
     parser.add_argument("--eval-interval", type=int, default=100)
     parser.add_argument("--eval-batches", type=int, default=10)
     parser.add_argument("--checkpoint-interval", type=int, default=500)
-    parser.add_argument("--checkpoint-path", type=str,
-                        default="checkpoints/model.pt")
-    parser.add_argument("--log-path", type=str,
-                        default="logs/training.csv")
+    parser.add_argument("--run-name", "--experiment-name", type=str, help="Name for this experiment")
+    parser.add_argument("--experiments-dir", type=str, default="experiments")
+    parser.add_argument("--checkpoint-path", type=str, help="Optional extra checkpoint copy")
+    parser.add_argument("--log-path", type=str, help="Optional extra CSV copy")
     parser.add_argument("--resume-from", type=str, default=None)
 
-    return parser.parse_args()
+    # Restore the previous settings first, then apply explicit CLI overrides.
+    options, _ = parser.parse_known_args()
+    previous = resume_config(options.resume_from)
+    if previous:
+        for key in ("resume_from", "checkpoint_path", "log_path"):
+            previous.pop(key, None)
+        parser.set_defaults(**previous)
+
+    args = parser.parse_args()
+    if not args.train_data or not args.val_data:
+        parser.error("--train-data and --val-data are required for a new run")
+    if args.run_name is None:
+        args.run_name = datetime.now().strftime("run-%Y%m%d-%H%M%S")
+    return args
 
 
 def load_dataset(
@@ -204,46 +219,29 @@ def main():
             optimizer
         )
 
-        if not 0 <= start_step <= args.max_steps:
-            raise ValueError("Checkpoint iteration must be between 0 and max_steps")
+        if not 0 <= start_step < args.max_steps:
+            raise ValueError(f"--max-steps must exceed checkpoint step {start_step}")
         print(f"Resumed from step {start_step} at {previous_elapsed:.2f}s")
 
     # 6. Prepare logging and checkpointing
 
-    checkpoint_path = Path(args.checkpoint_path)
-    checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
+    run_dir = prepare_run(args, start_step, num_params, len(train_data), len(val_data))
+    print(f"Experiment directory: {run_dir}", flush=True)
+    checkpoint_path = run_dir / "checkpoint.pt"
+    log_path = run_dir / "training.csv"
 
-    log_path = Path(args.log_path)
-    log_path.parent.mkdir(parents=True, exist_ok=True)
-
-    append_log = (
-        args.resume_from is not None
-        and log_path.exists()
-        and log_path.stat().st_size > 0
-    )
-
-    log_mode = "a" if append_log else "w"
+    use_cuda = torch.device(device).type == "cuda"
+    if use_cuda:
+        torch.cuda.reset_peak_memory_stats(device)
 
     start_time = time.perf_counter()
-
+    last_elapsed = previous_elapsed
+    last_step = start_step
     model.train()
 
     # 7. Training loop
-
-    with open(log_path, log_mode, newline="") as log_file:
-
+    with open(log_path, "a", newline="", encoding="utf-8") as log_file:
         writer = csv.writer(log_file)
-
-        if not append_log:
-            writer.writerow([
-                "step",
-                "tokens",
-                "elapsed_time",
-                "lr",
-                "train_loss",
-                "val_loss",
-                "val_perplexity"
-            ])
 
         for step in range(start_step, args.max_steps):
 
@@ -305,6 +303,7 @@ def main():
             should_log = (
                 iteration % args.log_interval == 0
                 or should_eval
+                or iteration % args.checkpoint_interval == 0
                 or iteration == 1
             )
 
@@ -347,7 +346,16 @@ def main():
                     * args.context_length
                 )
 
-                message += f" | Time: {elapsed_time:.2f}s"
+                # End-to-end throughput includes validation and prior checkpoint I/O.
+                interval_tokens = (iteration - last_step) * args.batch_size * args.context_length
+                throughput = interval_tokens / max(elapsed_time - last_elapsed, 1e-9)
+                last_step, last_elapsed = iteration, elapsed_time
+                peak_gpu_mib = None
+                if use_cuda:
+                    peak_gpu_mib = torch.cuda.max_memory_allocated(device) / 1024**2
+                    message += f" | Peak GPU: {peak_gpu_mib:.0f} MiB"
+
+                message += f" | {throughput:,.0f} tokens/s | Time: {elapsed_time:.2f}s"
 
                 print(message, flush=True)
 
@@ -358,7 +366,9 @@ def main():
                     lr,
                     train_loss,
                     val_loss,
-                    val_perplexity
+                    val_perplexity,
+                    throughput,
+                    peak_gpu_mib
                 ])
 
                 log_file.flush()
@@ -369,15 +379,25 @@ def main():
                 iteration % args.checkpoint_interval == 0
                 or is_last
             ):
+                pending = checkpoint_path.with_suffix(".tmp")
                 save_checkpoint(
                     model,
                     optimizer,
                     iteration,
-                    checkpoint_path,
+                    pending,
                     elapsed_time=previous_elapsed + (time.perf_counter() - start_time),
                 )
 
-                print(f"Checkpoint saved at step {iteration}")
+                pending.replace(checkpoint_path)
+                export_file(checkpoint_path, args.checkpoint_path)
+                export_file(log_path, args.log_path)
+                print(f"Checkpoint saved at step {iteration}", flush=True)
+
+                # A plotting failure should never discard training progress.
+                try:
+                    plot_training(log_path)
+                except (OSError, ValueError, ArithmeticError) as error:
+                    print(f"Could not update training curves: {error}", flush=True)
 
     print("Training completed!")
 
