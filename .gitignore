@@ -170,3 +170,6 @@ outputs/
 
 # Profiling results
 *.prof
+
+# Experiment outputs
+experiments/

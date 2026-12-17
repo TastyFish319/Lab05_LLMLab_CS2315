@@ -5,7 +5,7 @@ import time
 
 from pathlib import Path
 
-from cs336_basics.bpe import train_bpe
+from cs336_basics.bpe_optimized import train_bpe
 
 
 def main():
