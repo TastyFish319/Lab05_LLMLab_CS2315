@@ -15,6 +15,7 @@ def save_checkpoint(
     out: CheckpointPath,
     *,
     elapsed_time: float = 0.0,
+    ablation: str | None = None,
 ) -> None:
     # Store NumPy's keys as plain integers for torch.load(weights_only=True).
     name, keys, pos, has_gauss, cached = np.random.get_state()
@@ -27,6 +28,8 @@ def save_checkpoint(
         "python_rng": random.getstate(),
         "torch_rng": torch.get_rng_state(),
     }
+    if ablation is not None:
+        checkpoint["ablation"] = ablation
     if torch.cuda.is_initialized():
         checkpoint["cuda_rng"] = torch.cuda.get_rng_state_all()
 
@@ -37,8 +40,14 @@ def load_training_checkpoint(
     src: CheckpointPath,
     model: torch.nn.Module,
     optimizer: torch.optim.Optimizer,
+    *,
+    ablation: str | None = None,
 ) -> tuple[int, float]:
     checkpoint = torch.load(src, map_location="cpu", weights_only=True)
+    # NoPE and post-norm have the same state_dict keys and shapes as the baseline.
+    saved = checkpoint.get("ablation", "baseline")
+    if saved != (ablation or "baseline"):
+        raise ValueError(f"Checkpoint requires scripts.train_ablation --ablation {saved}")
     model.load_state_dict(checkpoint["model"])
     optimizer.load_state_dict(checkpoint["optimizer"])
 

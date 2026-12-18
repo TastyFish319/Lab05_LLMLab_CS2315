@@ -44,7 +44,8 @@ def draw_panel(
     axis: str,
     series: list,
     xmax: float,
-    zero: bool = False
+    zero: bool = False,
+    target: float | None = None
 ) -> str:
     # 1. Use a common scale for training and validation measurements.
     elements = [
@@ -58,6 +59,8 @@ def draw_panel(
         elements.append(text(330, 171, "No measurements yet", 16, MUTED, 400, "middle"))
         return "".join(elements) + "</g>"
 
+    if target is not None:
+        values.append(target)
     low, high = min(values), max(values)
     margin = (high - low) * 0.09 or abs(high) * 0.05 or 0.1
     low = 0 if zero else max(0, low - margin)
@@ -79,6 +82,10 @@ def draw_panel(
             tick = round(tick)
         px = left + width * tick / xmax
         elements.append(text(px, 290, label(tick), 13, MUTED, 400, "middle"))
+
+    if target is not None:
+        py = top + height * (high - target) / (high - low)
+        elements.append(f'<path d="M{left} {py}h{width}" stroke="{MUTED}" stroke-dasharray="6 4"/>')
 
     # 3. Keep raw observations. Non-finite values break the line.
     for color, points in series:

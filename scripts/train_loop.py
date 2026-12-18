@@ -13,8 +13,13 @@ from cs336_basics.cross_entropy import cross_entropy
 from cs336_basics.optimizer_module import AdamW, cosine_lr, gradient_clip
 from cs336_basics.data_loading import get_batch
 from cs336_basics.checkpointing import save_checkpoint, load_training_checkpoint
-from .experiment import export_file, prepare_run, resume_config
-from .plot_training import plot_training
+
+if __package__:
+    from .experiment import BestWeights, export_file, prepare_run, resume_config
+    from .plot_training import plot_training
+else:
+    from experiment import BestWeights, export_file, prepare_run, resume_config
+    from plot_training import plot_training
 
 
 def parse_args():
@@ -227,6 +232,7 @@ def main():
 
     run_dir = prepare_run(args, start_step, num_params, len(train_data), len(val_data))
     print(f"Experiment directory: {run_dir}", flush=True)
+    best = BestWeights(run_dir, args.resume_from, start_step)
     checkpoint_path = run_dir / "checkpoint.pt"
     log_path = run_dir / "training.csv"
 
@@ -328,6 +334,7 @@ def main():
                         args.eval_batches
                     )
 
+                    best.update(model, iteration, val_loss)
                     val_perplexity = (
                         math.exp(val_loss)
                         if val_loss < 709

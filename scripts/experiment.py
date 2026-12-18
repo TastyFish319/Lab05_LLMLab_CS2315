@@ -1,8 +1,9 @@
 import argparse
 import csv
 import json
+import math
 import shutil
-from datetime import datetime, timezone
+from datetime import datetime, UTC
 from pathlib import Path
 
 import torch
@@ -64,7 +65,7 @@ def prepare_run(
     run_dir = create_run_dir(Path(args.experiments_dir), args.run_name)
     config = {
         "args": vars(args),
-        "created_at": datetime.now(timezone.utc).isoformat(),
+        "created_at": datetime.now(UTC).isoformat(),
         "start_step": start_step,
         "num_params": num_params,
         "train_tokens": train_size,
@@ -99,3 +100,38 @@ def export_file(source: Path, destination: str | None) -> None:
     if destination and source.resolve() != Path(destination).resolve():
         Path(destination).parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(source, destination)
+
+
+class BestWeights:
+    """Track the lowest finite validation loss independently of periodic checkpoints."""
+
+    def __init__(self, run_dir: Path, resume_from: str | None, start_step: int):
+        self.path = run_dir / "best.pt"
+        self.loss = math.inf
+        if not resume_from or Path(resume_from).name != "checkpoint.pt":
+            return
+
+        # Only inherit weights from the history included in this run.
+        source = Path(resume_from).resolve().with_name("best.pt")
+        if not source.is_file():
+            return
+        best = torch.load(source, map_location="cpu", weights_only=True)
+        if best["iteration"] <= start_step and math.isfinite(best["val_loss"]):
+            shutil.copyfile(source, self.path)
+            self.loss = best["val_loss"]
+            print(f"Inherited best validation loss {self.loss:.6f} at step {best['iteration']}")
+
+    def update(self, model: torch.nn.Module, iteration: int, val_loss: float) -> None:
+        if not math.isfinite(val_loss) or val_loss >= self.loss:
+            return
+
+        # Keep the previous best intact if writing the new weights is interrupted.
+        pending = self.path.with_suffix(".tmp")
+        torch.save({
+            "model": model.state_dict(),
+            "iteration": iteration,
+            "val_loss": val_loss
+        }, pending)
+        pending.replace(self.path)
+        self.loss = val_loss
+        print(f"Saved best.pt at step {iteration} | Val loss: {val_loss:.6f}", flush=True)
